@@ -66,6 +66,9 @@ class Spider(Spider):
         self.sources = {}       # group_key -> {'name', 'template_id', 'label'}
         self.timeout = 15
 
+    def getName(self):
+        return '咕噜'
+
     def init(self, extend=''):
         pass
 
@@ -160,7 +163,8 @@ class Spider(Spider):
 
     def _handshake(self):
         priv = ECC.generate(curve='P-256')
-        pub = priv.public_key().export_key(format='raw')
+        point = priv.public_key().pointQ
+        pub = b'\x04' + int(point.x).to_bytes(32, 'big') + int(point.y).to_bytes(32, 'big')
         body = self._pb_bytes(1, pub) + self._pb_bytes(2, '1.0.0') + self._pb_bytes(
             3, self._pb_var(1, 1) + self._pb_var(2, 1) + self._pb_var(3, 1)
         )
@@ -181,14 +185,24 @@ class Spider(Spider):
                 server_pub = value
         if not sid or not server_pub:
             return False
-        shared = priv.d * ECC.import_key(server_pub, curve_name='P-256').pointQ
-        secret = shared.x.to_bytes(32, 'big')
+        if len(server_pub) == 65 and server_pub[0] == 4:
+            server_key = ECC.construct(
+                curve='P-256',
+                point_x=int.from_bytes(server_pub[1:33], 'big'),
+                point_y=int.from_bytes(server_pub[33:65], 'big'),
+            )
+        else:
+            server_key = ECC.import_key(server_pub, curve_name='P-256')
+        shared = server_key.pointQ * int(priv.d)
+        secret = int(shared.x).to_bytes(32, 'big')
         mac = hmac.new(sid.encode('utf-8'), secret, hashlib.sha256).digest()
         self.key = hmac.new(mac, b'v2-session\x01', hashlib.sha256).digest()
         self.sid = sid
         return True
 
     def _call_api(self, cmd, sub, body):
+        if not self.key:
+            return None
         ts = int(time.time() * 1000)
         inner = (self._pb_var(1, ts) + self._pb_var(2, cmd) + self._pb_var(3, sub)
                  + self._pb_bytes(4, self.dev_id) + self._pb_bytes(5, b'')
@@ -261,11 +275,14 @@ class Spider(Spider):
             for _ in range(2):
                 try:
                     self.key = None
+                    self.sid = ''
                     self.dev_id = os.urandom(8).hex()
                     if self._handshake() and self._boot():
                         return True
                 except Exception:
                     pass
+                self.key = None
+                self.sid = ''
                 time.sleep(0.3)
             return False
 
@@ -382,7 +399,7 @@ class Spider(Spider):
                 continue
         return ''
 
-    def homeContent(self, filter):
+    def homeContent(self, filter=False):
         self._ensure_boot()
         classes = [('movie', '电影'), ('tv', '电视剧'), ('variety', '综艺'), ('anime', '动漫'),
                    ('short', '短剧'), ('doc', '纪录片'), ('cn', '大陆剧'), ('hk', '港剧'),
@@ -391,12 +408,13 @@ class Spider(Spider):
             {'n': str(y), 'v': str(y)} for y in range(2026, 2009, -1)
         ] + [{'n': '更早', 'v': '2009'}]
         sorts = [{'n': '最热', 'v': 'vod_hits_week'}, {'n': '最新', 'v': 'vod_time'}, {'n': '评分', 'v': 'vod_score'}]
-        result = {'class': [{'type_name': n, 'type_id': t} for t, n in classes], 'list': []}
+        filters = {}
         for tid, _ in classes:
-            result[tid] = [
+            filters[tid] = [
                 {'key': 'year', 'name': '年份', 'init': '', 'value': years},
                 {'key': 'sort', 'name': '排序', 'init': 'vod_hits_week', 'value': sorts},
             ]
+        result = {'class': [{'type_name': n, 'type_id': t} for t, n in classes], 'list': [], 'filters': filters}
         resp = self._call_api(3, 66, self._pb_var(1, 8) + self._pb_var(2, 1))
         if resp:
             result['list'] = self._parse_list(resp, 24)
@@ -407,7 +425,7 @@ class Spider(Spider):
         resp = self._call_api(3, 66, self._pb_var(1, 9) + self._pb_var(2, 1))
         return {'list': self._parse_list(resp, 24) if resp else []}
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg, filter=False, extend=None):
         self._ensure_boot()
         try:
             pg = int(pg)
@@ -429,7 +447,7 @@ class Spider(Spider):
         return {'list': items, 'page': pg, 'pagecount': pg + 1 if len(items) >= (10 if types.get(tid, 9) <= 12 else 2) else pg,
                 'limit': len(items) or 12, 'total': len(items)}
 
-    def searchContent(self, key, quick, pg='1'):
+    def searchContent(self, key, quick=False, pg='1'):
         self._ensure_boot()
         try:
             pg = int(pg)
@@ -522,7 +540,7 @@ class Spider(Spider):
         vod['vod_play_url'] = '$$$'.join(plays)
         return {'list': [vod]}
 
-    def playerContent(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags=None):
         raw = str(id or '').strip()
         headers = {'User-Agent': self.UA}
 
